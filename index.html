@@ -60,7 +60,7 @@
       inset: 0;
       pointer-events: none;
       z-index: 2;
-      background: radial-gradient(ellipse at center, transparent 58%, rgba(2, 3, 12, 0.52) 100%);
+      background: radial-gradient(ellipse at center, transparent 66%, rgba(2, 3, 12, 0.34) 100%);
     }
 
     /* Speed warp overlay */
@@ -1060,6 +1060,7 @@
     import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
     import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
     import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+    import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 
     /* =========================================================
        1. SETTINGS & PERSISTENCE
@@ -1320,13 +1321,39 @@
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x04030e);
-    scene.fog = new THREE.FogExp2(0x0b0520, 0.0038);
+    scene.fog = new THREE.FogExp2(0x160a30, 0.0036);
 
     const camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.2, 520);
     camera.position.set(0, 4.0, 9.2);
 
     // Post-processing Composer (Selective HDR UnrealBloom)
-    const composer = new EffectComposer(renderer);
+    // The bloom chain needs a multisampled HDR target: rendering the scene into a
+    // plain render target drops the renderer's MSAA, which used to leave HIGH and
+    // ULTRA with more jagged edges than ECO. samples: 4 gives real MSAA back on
+    // WebGL2 (and is ignored gracefully elsewhere).
+    function createComposerTarget() {
+      // Ask the driver whether 4x MSAA is supported for RGBA16F renderbuffers;
+      // renderTarget.samples is silently ignored when it is not.
+      let msaa = 0;
+      try {
+        const gl = renderer.getContext();
+        const support = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES);
+        msaa = (support && support.includes(4)) ? 4 : ((support && support.includes(2)) ? 2 : 0);
+      } catch (e) { msaa = 0; }
+      const rt = new THREE.WebGLRenderTarget(
+        Math.max(1, Math.floor(window.innerWidth)),
+        Math.max(1, Math.floor(window.innerHeight)),
+        {
+          type: THREE.HalfFloatType,
+          samples: msaa,
+          depthBuffer: true,
+          stencilBuffer: false
+        }
+      );
+      rt.texture.name = "cyberstrike.hdr";
+      return rt;
+    }
+    const composer = new EffectComposer(renderer, createComposerTarget());
     const renderPass = new RenderPass(scene, camera);
     const bloomPass = new UnrealBloomPass(
       new THREE.Vector2(Math.floor(window.innerWidth * 0.5), Math.floor(window.innerHeight * 0.5)),
@@ -1335,29 +1362,106 @@
       0.78  // threshold
     );
     const outputPass = new OutputPass();
+
+    // Cinematic grade pass (runs in linear HDR, before tone mapping): speed-reactive
+    // chromatic aberration, lens vignette, faint scanlines and film grain. One
+    // full-screen pass, so it costs far less than stacking real blur passes.
+    const cinemaPass = new ShaderPass({
+      uniforms: {
+        tDiffuse: { value: null },
+        uTime: { value: 0 },
+        uBoost: { value: 0 },
+        uCA: { value: 0.0055 },
+        uGrain: { value: 0.05 },
+        uVignette: { value: 0.85 },
+        uRes: { value: new THREE.Vector2(1, 1) }
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec2 vUv;
+        uniform sampler2D tDiffuse;
+        uniform float uTime;
+        uniform float uBoost;
+        uniform float uCA;
+        uniform float uGrain;
+        uniform float uVignette;
+        uniform vec2 uRes;
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+        }
+        void main() {
+          vec2 uv = vUv;
+          vec2 c = uv - 0.5;
+          float r = length(c);
+          // Barrel-shaped chromatic split: edges leak more colour than the centre,
+          // and nitro widens it — the classic "warp" tell without any blur cost.
+          float ca = uCA * (0.35 + r * 1.8) * (1.0 + uBoost * 1.9);
+          vec3 col;
+          col.r = texture2D(tDiffuse, uv + c * ca).r;
+          col.g = texture2D(tDiffuse, uv).g;
+          col.b = texture2D(tDiffuse, uv - c * ca).b;
+          // Faint horizontal scanlines + animated grain break up flat gradient areas
+          float scan = 1.0 - 0.035 * step(0.5, fract(uv.y * uRes.y * 0.5));
+          col *= scan;
+          float n = hash(uv * uRes + fract(uTime) * 91.7) - 0.5;
+          col += n * uGrain * (0.35 + uBoost * 0.5);
+          // Lens vignette, slightly stronger while boosting
+          float vig = smoothstep(0.95, 0.28, r * (1.0 + uBoost * 0.15));
+          col *= mix(1.0, vig, uVignette);
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    cinemaPass.uniforms.tDiffuse.value = null;
     composer.addPass(renderPass);
     composer.addPass(bloomPass);
+    composer.addPass(cinemaPass);
     composer.addPass(outputPass);
 
+    let renderScale=1, basePoolOpacity=0.19, lastW, lastH, lastQuality, lastRatio, frameSum=0, frameCount=0;
     let useBloom = true;
     function applyGraphicsQuality() {
       const q = settings.graphicsQuality || "high";
+      const w = window.innerWidth;
+      const h = window.innerHeight;
       const dprMax = q === "ultra" ? 2.0 : (q === "high" ? 1.5 : 1.0);
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprMax));
-      renderer.setSize(window.innerWidth, window.innerHeight);
-      composer.setSize(window.innerWidth, window.innerHeight);
+      const budget = q === 'ultra' ? 3600000 : 2100000;
+      const pr = Math.min(window.devicePixelRatio || 1, dprMax, Math.sqrt(budget / Math.max(1,w*h))) * renderScale;
+      if (w === lastW && h === lastH && q === lastQuality && pr === lastRatio) return;
+      lastW=w; lastH=h; lastQuality=q; lastRatio=pr;
+      basePoolOpacity = q === 'eco' ? 0.09 : q === 'ultra' ? 0.26 : 0.19;
+      poolMatL.opacity = poolMatR.opacity = basePoolOpacity;
+      deckMat.normalScale.setScalar(q === 'eco' ? 0.25 : 0.58);
+      deckMat.envMapIntensity = q === 'ultra' ? 1.18 : 1.02;
+      renderer.setPixelRatio(pr);
+      renderer.setSize(w, h);
+      // EffectComposer keeps its own pixel ratio from the moment it was built (it was
+      // 1 then), so the composer used to render the scene at CSS resolution and
+      // stretched it to the canvas: HIGH and ULTRA never actually got their DPR.
+      composer.setPixelRatio(pr);
+      composer.setSize(w, h);
       useBloom = q !== "eco";
-      // ULTRA keeps the sharper resolution, but no longer pushes bloom harder than HIGH:
-      // the old 0.68 strength / 0.48 radius / 0.72 threshold made bright lights ahead
-      // blow out into a screen-filling glare.
-      bloomPass.strength = q === "ultra" ? 0.54 : 0.50;
-      bloomPass.radius = q === "ultra" ? 0.40 : 0.38;
+      // Bloom stays just under glare level: the sun ahead is kept below the threshold,
+      // so only the neon accents (rails, gantry strips, emissive models) glow.
+      bloomPass.strength = q === "ultra" ? 0.46 : 0.42;
+      bloomPass.radius = q === "ultra" ? 0.42 : 0.38;
       bloomPass.threshold = 0.80;
+      const bloomScale = q === "ultra" ? 0.55 : 0.45;
       bloomPass.setSize(
-        Math.floor(window.innerWidth * (q === "ultra" ? 0.65 : 0.45)),
-        Math.floor(window.innerHeight * (q === "ultra" ? 0.65 : 0.45))
+        Math.floor(w * pr * bloomScale),
+        Math.floor(h * pr * bloomScale)
       );
       if (typeof speedLines !== "undefined") speedLines.visible = q !== "eco";
+      cinemaPass.enabled = q !== "eco";
+      cinemaPass.uniforms.uGrain.value = q === "ultra" ? 0.05 : 0.035;
+      cinemaPass.uniforms.uVignette.value = q === "ultra" ? 0.85 : 0.6;
+      cinemaPass.uniforms.uRes.value.set(w * pr, h * pr);
       const badge = q.toUpperCase();
       document.getElementById("val-gfx").textContent = badge;
       document.getElementById("start-gfx-badge").textContent = badge;
@@ -1366,10 +1470,10 @@
     // Procedural Neon Synthwave Studio Environment Map (makes metallic cars & wet road reflect cyan/magenta!)
     function createCyberEnvMap() {
       const c = document.createElement("canvas");
-      c.width = 512; c.height = 256;
+      c.width = 1024; c.height = 512;
       const ctx = c.getContext("2d");
 
-      const grad = ctx.createLinearGradient(0, 0, 0, 256);
+      const grad = ctx.createLinearGradient(0, 0, 0, 512);
       grad.addColorStop(0.00, "#030414");
       grad.addColorStop(0.32, "#120836");
       grad.addColorStop(0.49, "#ff2ae6");
@@ -1377,7 +1481,7 @@
       grad.addColorStop(0.58, "#0a1026");
       grad.addColorStop(1.00, "#02030a");
       ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, 512, 256);
+      ctx.fillRect(0, 0, 1024, 512);
 
       // Glowing softbox light strips to create sharp automotive specular highlights
       const drawStrip = (x, y, w, h, color) => {
@@ -1388,19 +1492,19 @@
         ctx.fillStyle = g;
         ctx.fillRect(x, y, w, h);
       };
-      drawStrip(40, 48, 120, 42, "rgba(0, 243, 255, 0.95)");
-      drawStrip(350, 48, 120, 42, "rgba(255, 42, 230, 0.95)");
-      drawStrip(180, 18, 152, 28, "rgba(180, 240, 255, 0.85)");
-      drawStrip(0, 118, 512, 16, "rgba(0, 243, 255, 0.45)");
+      drawStrip(80, 96, 240, 84, "rgba(0, 243, 255, 0.95)");
+      drawStrip(700, 96, 240, 84, "rgba(255, 42, 230, 0.95)");
+      drawStrip(360, 36, 304, 56, "rgba(180, 240, 255, 0.85)");
+      drawStrip(0, 236, 1024, 32, "rgba(0, 243, 255, 0.45)");
 
       // Synthwave sun disc in reflection
-      const sunGrad = ctx.createRadialGradient(256, 116, 4, 256, 116, 46);
+      const sunGrad = ctx.createRadialGradient(512, 232, 8, 512, 232, 92);
       sunGrad.addColorStop(0, "rgba(255, 240, 160, 1)");
       sunGrad.addColorStop(0.4, "rgba(255, 60, 180, 0.85)");
       sunGrad.addColorStop(1, "rgba(255, 42, 230, 0)");
       ctx.fillStyle = sunGrad;
       ctx.beginPath();
-      ctx.arc(256, 116, 46, 0, Math.PI * 2);
+      ctx.arc(512, 232, 92, 0, Math.PI * 2);
       ctx.fill();
 
       const tex = new THREE.CanvasTexture(c);
@@ -1455,6 +1559,107 @@
     const glowTexBlue = createGlowSpriteTexture("rgba(240,250,255,1)", "rgba(30,144,255,0.95)", "rgba(0,80,255,0.2)");
     const glowTexOrange = createGlowSpriteTexture("rgba(255,255,220,1)", "rgba(255,153,0,0.9)", "rgba(255,60,0,0.2)");
     const glowTexLime = createGlowSpriteTexture("rgba(235,255,245,1)", "rgba(57,255,136,0.85)", "rgba(0,220,100,0.18)");
+
+    // Cheap contact shadow: a soft blob under each car reads as grounding far better
+    // than a real shadow map costs on a phone GPU.
+    function createBlobShadowTexture() {
+      const c = document.createElement("canvas");
+      c.width = 128; c.height = 128;
+      const ctx = c.getContext("2d");
+      const g = ctx.createRadialGradient(64, 64, 4, 64, 64, 62);
+      g.addColorStop(0, "rgba(0,0,0,0.78)");
+      g.addColorStop(0.45, "rgba(0,0,0,0.44)");
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(64, 64, 62, 42, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      return t;
+    }
+    const blobShadowMat = new THREE.MeshBasicMaterial({
+      map: createBlobShadowTexture(),
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false
+    });
+
+    // Neon smeared across wet asphalt: a streak of light bleeding inward from each
+    // guardrail, which is what sells a glossy rain-soaked road under neon.
+    function createRailPoolTexture(rgb) {
+      const c = document.createElement("canvas");
+      c.width = 64; c.height = 256;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, 64, 256);
+      const g = ctx.createLinearGradient(0, 0, 64, 0);
+      g.addColorStop(0, `rgba(${rgb},0.98)`);
+      g.addColorStop(0.28, `rgba(${rgb},0.52)`);
+      g.addColorStop(0.7, `rgba(${rgb},0.14)`);
+      g.addColorStop(1, `rgba(${rgb},0)`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 64, 256);
+      // Speckled break-up so the smear is puddle streaks, not a flat gradient
+      ctx.globalCompositeOperation = "destination-out";
+      for (let i = 0; i < 34; i++) {
+        ctx.fillStyle = `rgba(0,0,0,${0.30 + Math.random() * 0.55})`;
+        ctx.fillRect(0, Math.random() * 256, 64, 1 + Math.random() * 9);
+      }
+      for (let i = 0; i < 22; i++) {
+        ctx.fillStyle = `rgba(0,0,0,${0.22 + Math.random() * 0.35})`;
+        ctx.beginPath();
+        ctx.ellipse(Math.random() * 64, Math.random() * 256, 2 + Math.random() * 7, 3 + Math.random() * 13, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalCompositeOperation = "source-over";
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.wrapS = THREE.ClampToEdgeWrapping;
+      t.wrapT = THREE.RepeatWrapping;
+      return t;
+    }
+
+    const poolTex = createRailPoolTexture("255,255,255");
+    const poolMatL = new THREE.MeshBasicMaterial({
+      map: poolTex, color: 0x00dfff, transparent: true, opacity: 0.19,
+      blending: THREE.AdditiveBlending, depthWrite: false
+    });
+    const poolMatR = new THREE.MeshBasicMaterial({
+      map: poolTex, color: 0xff2ae6, transparent: true, opacity: 0.19,
+      blending: THREE.AdditiveBlending, depthWrite: false
+    });
+
+    // Holographic ad boards & signage for the skyline
+    function createHoloBillboardTexture(title, sub, accent) {
+      const c = document.createElement("canvas");
+      c.width = 256; c.height = 128;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "rgba(5, 3, 16, 0.86)";
+      ctx.fillRect(0, 0, 256, 128);
+      for (let y = 0; y < 128; y += 4) {
+        ctx.fillStyle = "rgba(0, 0, 0, 0.32)";
+        ctx.fillRect(0, y, 256, 2);
+      }
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 5;
+      ctx.shadowColor = accent;
+      ctx.shadowBlur = 16;
+      ctx.strokeRect(7, 7, 242, 114);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = accent;
+      ctx.font = "bold 44px Orbitron, Chakra Petch, sans-serif";
+      ctx.fillText(title, 128, 55);
+      ctx.shadowBlur = 8;
+      ctx.fillStyle = "rgba(255,255,255,0.94)";
+      ctx.font = "bold 19px Chakra Petch, sans-serif";
+      ctx.fillText(sub, 128, 96);
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.anisotropy = 4;
+      return t;
+    }
 
     function createRoadTextures() {
       const w = 512, h = 512;
@@ -1533,13 +1738,64 @@
         cr.beginPath(); cr.arc(px, py, pr, 0, Math.PI * 2); cr.fill();
       }
 
+      // Height field → tangent-space normal map: asphalt grain + shallow wet puddles,
+      // so reflections and the neon light underneath break up across the road instead
+      // of sliding over a perfectly flat surface.
+      const nh = 256;
+      const hCanvas = document.createElement("canvas"); hCanvas.width = nh; hCanvas.height = nh;
+      const hctx = hCanvas.getContext("2d");
+      hctx.fillStyle = "#808080";
+      hctx.fillRect(0, 0, nh, nh);
+      for (let i = 0; i < 900; i++) {
+        const hx = Math.random() * nh, hy = Math.random() * nh;
+        const hr = 1 + Math.random() * 3;
+        const hv = 112 + Math.floor(Math.random() * 32);
+        hctx.fillStyle = `rgba(${hv},${hv},${hv},0.55)`;
+        hctx.beginPath(); hctx.arc(hx, hy, hr, 0, Math.PI * 2); hctx.fill();
+      }
+      for (let i = 0; i < 28; i++) {
+        const hx = Math.random() * nh, hy = Math.random() * nh;
+        const hr = 12 + Math.random() * 42;
+        const hg = hctx.createRadialGradient(hx, hy, 0, hx, hy, hr);
+        hg.addColorStop(0, "rgba(90,90,90,0.85)");
+        hg.addColorStop(0.65, "rgba(118,118,118,0.5)");
+        hg.addColorStop(1, "rgba(128,128,128,0)");
+        hctx.fillStyle = hg;
+        hctx.beginPath(); hctx.arc(hx, hy, hr, 0, Math.PI * 2); hctx.fill();
+      }
+      const hData = hctx.getImageData(0, 0, nh, nh).data;
+      const cNormal = document.createElement("canvas"); cNormal.width = nh; cNormal.height = nh;
+      const nctx = cNormal.getContext("2d");
+      const nImg = nctx.createImageData(nh, nh);
+      const heightAt = (px, py) => hData[((py & (nh - 1)) * nh + (px & (nh - 1))) * 4] / 255;
+      for (let py = 0; py < nh; py++) {
+        for (let px = 0; px < nh; px++) {
+          const dx = heightAt(px + 1, py) - heightAt(px - 1, py);
+          const dy = heightAt(px, py + 1) - heightAt(px, py - 1);
+          const nx = -dx * 2.4;
+          const ny = -dy * 2.4;
+          const len = Math.sqrt(nx * nx + ny * ny + 1.0);
+          const o = (py * nh + px) * 4;
+          nImg.data[o] = Math.floor((nx / len * 0.5 + 0.5) * 255);
+          nImg.data[o + 1] = Math.floor((ny / len * 0.5 + 0.5) * 255);
+          nImg.data[o + 2] = Math.floor((1.0 / len * 0.5 + 0.5) * 255);
+          nImg.data[o + 3] = 255;
+        }
+      }
+      nctx.putImageData(nImg, 0, 0);
+
+      const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
       const map = new THREE.CanvasTexture(cMap);
       map.colorSpace = THREE.SRGBColorSpace;
-      map.anisotropy = 4;
+      map.anisotropy = aniso;
       const emissiveMap = new THREE.CanvasTexture(cEm);
       emissiveMap.colorSpace = THREE.SRGBColorSpace;
+      emissiveMap.anisotropy = aniso;
       const roughnessMap = new THREE.CanvasTexture(cRough);
-      return { map, emissiveMap, roughnessMap };
+      roughnessMap.anisotropy = aniso;
+      const normalMap = new THREE.CanvasTexture(cNormal);
+      normalMap.anisotropy = aniso;
+      return { map, emissiveMap, roughnessMap, normalMap };
     }
 
     function createChevronTexture(colorHex) {
@@ -1605,7 +1861,7 @@
           col = mix(col, zenith, smoothstep(0.62, 0.92, h));
           // Subtle horizon glow band toward -Z
           float backGlow = pow(max(0.0, -dir.z), 4.0) * exp(-abs(dir.y - 0.04) * 9.0);
-          col += vec3(0.65, 0.14, 0.45) * backGlow * 0.85;
+          col += vec3(0.65, 0.14, 0.45) * backGlow * 0.32;
           // Subtle animated aurora shimmer high up
           float band = sin(dir.x * 7.0 + uTime * 0.22) * sin(dir.z * 5.0 - uTime * 0.15);
           col += vec3(0.0, 0.22, 0.32) * smoothstep(0.55, 0.88, h) * max(0.0, band) * 0.18;
@@ -1680,25 +1936,97 @@
     );
     scene.add(stars);
 
-    // Speed Streaks / Warp Lines
-    const STREAK_COUNT = 90;
+    // Speed Streaks / Warp Lines — one BufferGeometry of camera-facing billboards
+    // instead of 90 separate boxes + draw calls; they thin out with quality so ECO
+    // stays cheap.
+    const STREAK_COUNT = 110;
     const streakGroup = new THREE.Group();
     scene.add(streakGroup);
     const speedLines = streakGroup;
     const streaks = [];
-    const streakGeo = new THREE.BoxGeometry(0.06, 0.06, 12);
-    const streakMatCyan = new THREE.MeshBasicMaterial({ color: 0x00f3ff, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false });
-    const streakMatMag = new THREE.MeshBasicMaterial({ color: 0xff2ae6, transparent: true, opacity: 0.40, blending: THREE.AdditiveBlending, depthWrite: false });
+    const streakData = new Float32Array(STREAK_COUNT * 4); // x, y, z, length
+    const streakColors = new Float32Array(STREAK_COUNT * 3);
     for (let i = 0; i < STREAK_COUNT; i++) {
-      const m = new THREE.Mesh(streakGeo, i % 2 === 0 ? streakMatCyan : streakMatMag);
       const side = Math.random() < 0.5 ? -1 : 1;
-      m.position.set(
-        side * (8.5 + Math.random() * 24),
-        Math.random() * 18 - 1,
-        -Math.random() * 220 + 15
-      );
-      streakGroup.add(m);
-      streaks.push({ mesh: m, speedMult: 0.9 + Math.random() * 0.8 });
+      streakData[i * 4] = side * (7.5 + Math.random() * 26);
+      streakData[i * 4 + 1] = Math.random() * 18 - 1;
+      streakData[i * 4 + 2] = -Math.random() * 220 + 15;
+      streakData[i * 4 + 3] = 4 + Math.random() * 9;
+      const cyanish = i % 2 === 0;
+      streakColors[i * 3] = cyanish ? 0.0 : 1.0;
+      streakColors[i * 3 + 1] = cyanish ? 0.95 : 0.16;
+      streakColors[i * 3 + 2] = cyanish ? 1.0 : 0.90;
+      streaks.push({ speedMult: 0.9 + Math.random() * 0.8 });
+    }
+    const streakPosBuf = new THREE.BufferAttribute(new Float32Array(STREAK_COUNT * 12), 3);
+    streakPosBuf.setUsage(THREE.DynamicDrawUsage);
+    const ribbonColors = new Float32Array(STREAK_COUNT * 12);
+    for (let i = 0; i < STREAK_COUNT * 4; i++) {
+      const j = (i >> 2) * 3;
+      ribbonColors.set(streakColors.subarray(j,j+3), i*3);
+    }
+    const streakColBuf = new THREE.BufferAttribute(ribbonColors, 3);
+    const streakAlphaBuf = new THREE.BufferAttribute(new Float32Array(STREAK_COUNT * 4), 1);
+    streakAlphaBuf.setUsage(THREE.DynamicDrawUsage);
+    const streakGeo = new THREE.BufferGeometry();
+    streakGeo.setAttribute("position", streakPosBuf);
+    streakGeo.setAttribute("aColor", streakColBuf);
+    streakGeo.setAttribute("aAlpha", streakAlphaBuf);
+    const streakMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide, forceSinglePass: true,
+      vertexShader: `
+        attribute vec3 aColor;
+        attribute float aAlpha;
+        varying vec3 vCol;
+        varying float vA;
+        void main() {
+          vCol = aColor;
+          vA = aAlpha;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vCol;
+        varying float vA;
+        void main() {
+          if (vA <= 0.001) discard;
+          gl_FragColor = vec4(vCol * 1.15, vA * 0.55);
+        }
+      `
+    });
+    const streakMesh = new THREE.Mesh(streakGeo, streakMat);
+    streakMesh.frustumCulled = false;
+    streakGroup.add(streakMesh);
+    const streakIndices = [];
+    for (let i = 0; i < STREAK_COUNT; i++) {
+      streakIndices.push(i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 2, i * 4 + 1, i * 4 + 3);
+    }
+    streakGeo.setIndex(streakIndices);
+    function updateStreakGeometry(isBoosting, boostAmount) {
+      const keep = settings.graphicsQuality === "eco" ? 0.45 : 1.0;
+      const pos = streakPosBuf.array;
+      const alpha = streakAlphaBuf.array;
+      for (let i = 0; i < STREAK_COUNT; i++) {
+        const s = streaks[i];
+        const sx = streakData[i * 4];
+        const sy = streakData[i * 4 + 1];
+        const sz = streakData[i * 4 + 2];
+        const len = streakData[i * 4 + 3] * (isBoosting ? 2.6 : 1.0) * (1 + boostAmount * 0.5);
+        const w = (isBoosting ? 0.075 : 0.045) * (0.7 + s.speedMult * 0.3);
+        const a = (i < Math.floor(STREAK_COUNT * keep)) ? (isBoosting ? 1.0 : 0.55) : 0.0;
+        const o = i * 12;
+        pos[o + 0] = sx - w; pos[o + 1] = sy; pos[o + 2] = sz;
+        pos[o + 3] = sx + w; pos[o + 4] = sy; pos[o + 5] = sz;
+        pos[o + 6] = sx - w; pos[o + 7] = sy; pos[o + 8] = sz - len;
+        pos[o + 9] = sx + w; pos[o + 10] = sy; pos[o + 11] = sz - len;
+        const ao = i * 4;
+        alpha[ao + 0] = a; alpha[ao + 1] = a; alpha[ao + 2] = 0; alpha[ao + 3] = 0;
+      }
+      streakPosBuf.needsUpdate = true;
+      streakAlphaBuf.needsUpdate = true;
     }
 
     /* =========================================================
@@ -1832,6 +2160,140 @@
     fallbackHull.position.y = 0.4;
     playerVisualRoot.add(fallbackHull);
 
+    /* ---- Layered 3D armour kit for the hovercar -------------------------------
+       Pods, fins, canopy frame, splitter and neon strips give the car a much
+       deeper silhouette than the single GLB shell. It hangs off playerGroup (not
+       playerVisualRoot, which is cleared when the GLB swaps in), so it follows
+       steering roll, hover bob, jump and boost exactly like the body.
+       Every dimension is a fraction of the measured body, so the kit hugs the
+       real model instead of guessing its height. */
+    const armorMat = new THREE.MeshStandardMaterial({ color: 0x121c36, metalness: 0.86, roughness: 0.26, envMapIntensity: 1.35 });
+    const armorTrimMat = new THREE.MeshStandardMaterial({ color: 0x2b3854, metalness: 0.92, roughness: 0.16, envMapIntensity: 1.5 });
+    const armorDarkMat = new THREE.MeshStandardMaterial({ color: 0x080b16, metalness: 0.7, roughness: 0.45 });
+    // HDR colours (above 1.0) so these accents actually clear the bloom threshold
+    // and glow, instead of reading as flat paint like plain <=1 colours do.
+    const neonCyanHDR = new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.30, 1.45, 1.75) });
+    const neonMagentaHDR = new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(1.55, 0.22, 1.25) });
+
+    const amberTrim = new THREE.MeshBasicMaterial({color:new THREE.Color(2,0.65,0.05)});
+    const detailStripGeo = new THREE.BoxGeometry(0.055, 0.05, 1.0);
+    const detailPanelGeo = new THREE.BoxGeometry(0.34, 0.13, 1.5);
+    const detailPodGeo = new THREE.CylinderGeometry(0.19, 0.22, 0.52, 12, 1, false);
+    detailPodGeo.rotateX(Math.PI * 0.5);
+    const detailFinGeo = new THREE.BoxGeometry(0.05, 0.62, 0.42);
+    const detailRingGeo = new THREE.TorusGeometry(0.22, 0.045, 8, 16);
+    const detailCanopyGeo = new THREE.TorusGeometry(0.52, 0.055, 10, 22, Math.PI);
+    const detailSplitterGeo = new THREE.BoxGeometry(1.72, 0.07, 0.42);
+    const detailWingGeo = new THREE.BoxGeometry(1.86, 0.06, 0.36);
+    const detailStrutGeo = new THREE.BoxGeometry(0.07, 0.4, 0.07);
+    const detailGlassGeo = new THREE.SphereGeometry(0.5, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.55);
+    const glassMat = new THREE.MeshStandardMaterial({ color: 0x0a2a44, metalness: 0.2, roughness: 0.05, transparent: true, opacity: 0.5, envMapIntensity: 2.2 });
+
+    function buildHovercarDetail(target, dims) {
+      const W = dims.width, H = dims.height, L = dims.length;
+      const halfW = W * 0.5, halfL = L * 0.5;
+      const g = new THREE.Group();
+
+      for (const sx of [-1, 1]) {
+        // Side armour pods just proud of the bodywork
+        const pod = new THREE.Mesh(detailPanelGeo, armorMat);
+        pod.position.set(sx * halfW * 0.95, H * 0.46, 0);
+        pod.scale.set(1, 1, L / 4.6);
+        pod.rotation.set(-0.12, sx * 0.06, sx * 0.13);
+        g.add(pod);
+
+        const podTrim = new THREE.Mesh(detailStripGeo, neonCyanHDR);
+        podTrim.position.set(sx * halfW * 1.06, H * 0.40, -L * 0.05);
+        podTrim.rotation.z = sx * 0.13;
+        podTrim.scale.z = (L / 4.6) * 1.4;
+        g.add(podTrim);
+
+        // Hover pods, each with a glowing ring just under it
+        for (const sz of [-1, 1]) {
+          const hover = new THREE.Mesh(detailPodGeo, armorTrimMat);
+          hover.position.set(sx * halfW * 0.82, H * 0.22, sz * L * 0.29);
+          hover.scale.set(1, 1, 1);
+          hover.rotation.z = sx * 0.08;
+          g.add(hover);
+          const ring = new THREE.Mesh(detailRingGeo, neonCyanHDR);
+          ring.rotation.x = Math.PI * 0.5;
+          ring.position.set(sx * halfW * 0.82, H * 0.06, sz * L * 0.29);
+          g.add(ring);
+        }
+
+        // Rear stabiliser fin
+        const fin = new THREE.Mesh(detailFinGeo, armorDarkMat);
+        fin.position.set(sx * halfW * 1.02, H * 0.72, L * 0.31);
+        fin.rotation.set(-0.24, 0, sx * 0.3);
+        g.add(fin);
+        const amber = new THREE.Mesh(detailStripGeo, amberTrim);
+        amber.position.copy(fin.position);
+        amber.position.z += 0.22;
+        amber.rotation.x = 1.33;
+        amber.scale.z = 0.46;
+        g.add(amber);
+      }
+
+      // Cockpit canopy frame + tinted glass sitting on the roof line
+      const canopy = new THREE.Mesh(detailCanopyGeo, armorTrimMat);
+      canopy.rotation.set(-Math.PI * 0.5, 0, Math.PI * 0.5);
+      canopy.position.set(0, H * 0.78, -L * 0.04);
+      canopy.scale.set(1, 0.62, Math.min(1.4, L / 3.9));
+      g.add(canopy);
+
+      const glass = new THREE.Mesh(detailGlassGeo, glassMat);
+      glass.scale.set(1, 0.62, 1.2);
+      glass.position.set(0, H * 0.44, -L * 0.04);
+      g.add(glass);
+
+      // Front splitter and rear wing, both outlined in neon
+      const splitter = new THREE.Mesh(detailSplitterGeo, armorMat);
+      splitter.position.set(0, H * 0.20, -halfL * 0.86);
+      splitter.rotation.x = 0.08;
+      splitter.scale.set(W / 1.9, 1, 1);
+      g.add(splitter);
+      const splitterNeon = new THREE.Mesh(detailStripGeo, neonMagentaHDR);
+      splitterNeon.position.set(0, H * 0.18, -halfL * 0.95);
+      splitterNeon.rotation.y = Math.PI * 0.5;
+      splitterNeon.scale.z = W * 0.9;
+      g.add(splitterNeon);
+
+      const wing = new THREE.Mesh(detailWingGeo, armorTrimMat);
+      wing.position.set(0, H * 0.88, L * 0.33);
+      wing.rotation.x = -0.16;
+      wing.scale.set(W / 1.9, 1, 1);
+      g.add(wing);
+      const wingNeon = new THREE.Mesh(detailStripGeo, neonCyanHDR);
+      wingNeon.position.set(0, H * 0.87, L * 0.375);
+      wingNeon.rotation.y = Math.PI * 0.5;
+      wingNeon.scale.z = W * 0.98;
+      g.add(wingNeon);
+      for (const sx of [-1, 1]) {
+        const strut = new THREE.Mesh(detailStrutGeo, armorDarkMat);
+        strut.position.set(sx * W * 0.37, H * 0.70, L * 0.32);
+        g.add(strut);
+      }
+
+      target.add(g);
+      return g;
+    }
+
+    let carDetail = buildHovercarDetail(playerGroup, { width: 1.8, height: 1.15, length: 3.9 });
+
+    // Re-cut the kit once the real body is known, so pods and wing sit on the
+    // actual roof line rather than on a guessed one.
+    function refitCarDetail() {
+      const box = new THREE.Box3().setFromObject(models.playerCar);
+      const size = box.getSize(new THREE.Vector3());
+      if (!isFinite(size.x) || size.x <= 0.2) return;
+      playerGroup.remove(carDetail);
+      carDetail = buildHovercarDetail(playerGroup, {
+        width: Math.max(1.3, size.x),
+        height: Math.max(0.6, size.y),
+        length: Math.max(2.6, size.z)
+      });
+    }
+
     // Twin Plasma Thruster Cones + Glow Sprites
     const thrusterConeGeo = new THREE.ConeGeometry(0.18, 1.4, 12, 1, true);
     thrusterConeGeo.rotateX(Math.PI * 0.5);
@@ -1891,6 +2353,11 @@
     );
     playerGroundGlow.rotation.x = -Math.PI * 0.5;
     scene.add(playerGroundGlow);
+
+    const playerShadow = new THREE.Mesh(new THREE.PlaneGeometry(3.0, 4.8), blobShadowMat.clone());
+    playerShadow.rotation.x = -Math.PI * 0.5;
+    playerShadow.position.set(0, 0.022, 0.05);
+    scene.add(playerShadow);
 
     // Holographic Fresnel Energy Shield Dome (GLSL Shader)
     const shieldUniforms = { uTime: { value: 0 } };
@@ -1957,9 +2424,11 @@
       emissive: new THREE.Color(0xffffff),
       emissiveIntensity: 1.35,
       roughnessMap: roadTex.roughnessMap,
-      roughness: 0.38,
-      metalness: 0.58,
-      envMapIntensity: 1.35
+      normalMap: roadTex.normalMap,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughness: 0.34,
+      metalness: 0.62,
+      envMapIntensity: 1.55
     });
     const underDeckMat = new THREE.MeshStandardMaterial({
       color: 0x0c1122,
@@ -1994,6 +2463,8 @@
     const segPylonGeo = new THREE.BoxGeometry(1.1, 28, 1.1);
     const segPadGeo = new THREE.PlaneGeometry(2.45, SEG_LEN * 0.92);
     segPadGeo.rotateX(-Math.PI * 0.5);
+    const poolGeo = new THREE.PlaneGeometry(4.6, SEG_LEN * 1.04);
+    poolGeo.rotateX(-Math.PI * 0.5);
     const segWarnGeo = new THREE.PlaneGeometry(ROAD_WIDTH * 0.92, SEG_LEN * 0.95);
     segWarnGeo.rotateX(-Math.PI * 0.5);
 
@@ -2007,8 +2478,10 @@
       under.position.y = -0.80;
       g.add(under);
 
-      const railMatL = new THREE.MeshBasicMaterial({ color: 0x00f3ff });
-      const railMatR = new THREE.MeshBasicMaterial({ color: 0xff2ae6 });
+      // Rails are white base material + per-instance colour, so the highway's
+      // hue drift survives the move to instanced rendering.
+      const railMatL = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      const railMatR = new THREE.MeshBasicMaterial({ color: 0xffffff });
 
       const railL = new THREE.Mesh(segRailGeo, railMatL);
       railL.position.set(-ROAD_HALF - 0.14, 0.24, 0);
@@ -2041,6 +2514,16 @@
       warnStrip.visible = false;
       g.add(warnStrip);
 
+      // Wet-road neon pool: the cyan and magenta guardrails bleed inward over the
+      // glossy asphalt, which is what makes the surface read as rain-soaked.
+      const poolL = new THREE.Mesh(poolGeo, poolMatL);
+      poolL.position.set(-ROAD_HALF + 2.3, 0.006, 0);
+      g.add(poolL);
+      const poolR = new THREE.Mesh(poolGeo, poolMatR);
+      poolR.position.set(ROAD_HALF - 2.3, 0.006, 0);
+      poolR.rotation.y = Math.PI;
+      g.add(poolR);
+
       roadGroup.add(g);
       roadSegments.push({
         group: g,
@@ -2054,6 +2537,40 @@
       });
     }
 
+    // Segment groups are transform templates only; submit one batch per component.
+    roadGroup.visible = false;
+    const roadBatches = roadSegments[0].group.children.map(part => {
+      const batch = new THREE.InstancedMesh(part.geometry, part.material, SEG_COUNT);
+      batch.frustumCulled = false;
+      batch.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      scene.add(batch);
+      return batch;
+    });
+    const partMatrix = new THREE.Matrix4();
+    // child order inside every segment template: 0 deck, 1 under, 2 railL,
+    // 3 railR, 4 postL, 5 postR, 6 pylon, 7 boostPad, 8 warnStrip, 9 poolL, 10 poolR
+    const RAIL_L_INDEX = 2, RAIL_R_INDEX = 3;
+    function submitHighway(railColorL, railColorR) {
+      for (const batch of roadBatches) batch.count = 0;
+      for (const {group} of roadSegments) {
+        if (!group.visible) continue;
+        group.updateMatrix();
+        group.children.forEach((part,i) => {
+          if (!part.visible) return;
+          part.updateMatrix();
+          const batch = roadBatches[i];
+          const n = batch.count++;
+          batch.setMatrixAt(n, partMatrix.multiplyMatrices(group.matrix, part.matrix));
+          if (i === RAIL_L_INDEX) batch.setColorAt(n, railColorL);
+          else if (i === RAIL_R_INDEX) batch.setColorAt(n, railColorR);
+        });
+      }
+      for (const batch of roadBatches) {
+        batch.instanceMatrix.needsUpdate = true;
+        if (batch.instanceColor) batch.instanceColor.needsUpdate = true;
+      }
+    }
+
     // Highway Portal Gates (massive real GLB arches!)
     const portalGroup = new THREE.Group();
     scene.add(portalGroup);
@@ -2064,6 +2581,7 @@
     const cityGroup = new THREE.Group();
     scene.add(cityGroup);
     const towers = [];
+    let cityProps = [];
 
     // Overhead Patrol Fighter Jets
     const fighterGroup = new THREE.Group();
@@ -2075,12 +2593,15 @@
       if (models.playerCar) {
         playerVisualRoot.clear();
         playerVisualRoot.add(cloneModel("playerCar"));
+        refitCarDetail();
       }
 
       // 2. Populate dense neon Cyberpunk Skyline from real GLBs!
       cityGroup.clear();
       towers.length = 0;
       const towerMatFallback = new THREE.MeshStandardMaterial({ color: 0x0b1024, metalness: 0.6, roughness: 0.4 });
+      const skylineProps = [];   // rooftop aerials, holo boards, spire fins — recycled with towers
+      const skylineAnchors = []; // {x, y, z} slots in the same 378-unit recycle window
       for (let i = 0; i < 28; i++) {
         const side = i % 2 === 0 ? -1 : 1;
         const useBlock = i % 3 === 0;
@@ -2097,14 +2618,73 @@
         tMesh.position.set(xOff, yOff, -i * 13.5);
         cityGroup.add(tMesh);
         towers.push({ mesh: tMesh, baseX: xOff, baseY: yOff });
+        // Approximate roof slot: the GLB base sits on y=0 before yOff, so the roof
+        // is the object's own height added on top of yOff.
+        const roofY = yOff + (useBlock ? 34 * scaleVar : 68 * scaleVar) * 0.9;
+        skylineAnchors.push({ x: xOff, y: roofY, z: -i * 13.5, side, scaleVar, index: i });
       }
+      // Rooftop hardware: aerials, mast clusters and neon fins on alternating towers.
+      const mastGeo = new THREE.CylinderGeometry(0.16, 0.34, 16, 6);
+      const mastCapGeo = new THREE.SphereGeometry(0.42, 8, 6);
+      const mastMat = new THREE.MeshStandardMaterial({ color: 0x1a2540, metalness: 0.85, roughness: 0.3 });
+      const mastTipCyan = new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.3, 1.4, 1.7) });
+      const mastTipMag = new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(1.5, 0.2, 1.2) });
+      const finBoardGeo = new THREE.BoxGeometry(6.4, 9.5, 0.24);
+      const holoTextures = [
+        createHoloBillboardTexture("NEO-KYOTO", "SECTOR 09 // ONLINE", "#00f3ff"),
+        createHoloBillboardTexture("ZERO//DAY", "HYPER-ENERGY", "#ff2ae6"),
+        createHoloBillboardTexture("ARASAKA", "CORP NETWORK", "#ffb300")
+      ];
+      const holoMats = holoTextures.map(t => new THREE.MeshBasicMaterial({
+        map: t, transparent: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.92
+      }));
+      for (let a = 0; a < skylineAnchors.length; a++) {
+        const an = skylineAnchors[a];
+        // Mast + beacon on every third tower
+        if (an.index % 3 !== 1) {
+          const mh = 10 + (an.scaleVar % 0.6) * 16;
+          const mast = new THREE.Mesh(mastGeo, mastMat);
+          mast.scale.set(1, mh / 16, 1);
+          mast.position.set(an.x + (an.index % 2 ? 2.2 : -2.2), an.y + mh * 0.5, an.z);
+          cityGroup.add(mast);
+          const tip = new THREE.Mesh(mastCapGeo, an.index % 2 ? mastTipCyan : mastTipMag);
+          tip.position.set(mast.position.x, an.y + mh, an.z);
+          cityGroup.add(tip);
+          skylineProps.push({ mesh: mast, z0: an.z, wrap: 378 });
+          skylineProps.push({ mesh: tip, z0: an.z, wrap: 378 });
+        }
+        // Tall holographic board every fourth tower, facing the road
+        if (an.index % 4 === 0) {
+          const board = new THREE.Mesh(finBoardGeo, holoMats[(an.index / 4) % holoMats.length]);
+          board.position.set(an.x + an.side * 5.5, an.y + 10, an.z);
+          board.rotation.y = -an.side * 0.42;
+          cityGroup.add(board);
+          skylineProps.push({ mesh: board, z0: an.z, wrap: 378 });
+        }
+      }
+      // A few real 3D roadside landmarks just outside the guardrail: billboard
+      // pylons and slab towers, so the shoulder is not empty air.
+      const shoulderSlabGeo = new THREE.BoxGeometry(4.2, 30, 4.2);
+      const shoulderMat = new THREE.MeshStandardMaterial({ color: 0x0d1428, metalness: 0.78, roughness: 0.32, envMapIntensity: 1.2 });
+      for (let s = 0; s < 4; s++) {
+        const side = s % 2 === 0 ? -1 : 1;
+        const slab = new THREE.Mesh(shoulderSlabGeo, shoulderMat);
+        slab.position.set(side * 15.5, 9, -s * 46 - 22);
+        cityGroup.add(slab);
+        const band = new THREE.Mesh(new THREE.BoxGeometry(4.36, 0.34, 4.36), side < 0 ? mastTipCyan : mastTipMag);
+        band.position.set(side * 15.5, 21, -s * 46 - 22);
+        cityGroup.add(band);
+        skylineProps.push({ mesh: slab, z0: slab.position.z, wrap: 378 });
+        skylineProps.push({ mesh: band, z0: slab.position.z, wrap: 378 });
+      }
+      cityProps = skylineProps;
 
       // 3. Populate Open Cyber Highway Gantry Arches + Flanking sci-fi-portal-gate GLBs
       portalGroup.clear();
       portals.length = 0;
       const gantryMat = new THREE.MeshStandardMaterial({ color: 0x0e1428, metalness: 0.72, roughness: 0.34 });
-      const gantryNeonCyan = new THREE.MeshBasicMaterial({ color: 0x00f3ff });
-      const gantryNeonMag = new THREE.MeshBasicMaterial({ color: 0xff2ae6 });
+      const gantryNeonCyan = new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.28, 1.4, 1.7) });
+      const gantryNeonMag = new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(1.55, 0.22, 1.25) });
       for (let i = 0; i < 4; i++) {
         const arch = new THREE.Group();
         // Open overhead highway gantry beam & support pillars outside guardrails
@@ -2207,6 +2787,7 @@
     let nextGapSlice = 52;
 
     // Shared geometries/materials for VFX & fallback
+    const enemyShadowGeo = new THREE.PlaneGeometry(2.8, 4.6);
     const boltCoreGeo = new THREE.BoxGeometry(0.16, 0.16, 2.8);
     const boltCoreMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     const boltHaloGeo = new THREE.BoxGeometry(0.42, 0.42, 3.2);
@@ -2214,6 +2795,11 @@
     const particleGeo = new THREE.BoxGeometry(0.32, 0.32, 0.32);
     const ringGeo = new THREE.RingGeometry(0.6, 1.0, 28);
     ringGeo.rotateX(-Math.PI * 0.5);
+    const explosionMats = {};
+    const sparks = new THREE.InstancedMesh(particleGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }), 256);
+    sparks.frustumCulled = false;
+    sparks.count = 0;
+    scene.add(sparks);
 
     const laserBeamGeo = new THREE.CylinderGeometry(0.11, 0.11, 3.2, 8);
     laserBeamGeo.rotateZ(Math.PI * 0.5);
@@ -2241,11 +2827,18 @@
     }
 
     function spawnExplosion(x, y, z, colorHex, count = 20) {
-      const mat = new THREE.MeshBasicMaterial({ color: colorHex, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false });
+      // Reuse one additive material per explosion colour instead of allocating a
+      // fresh material for every burst (each one was a shader compile hazard).
+      let mat = explosionMats[colorHex];
+      if (!mat) {
+        mat = new THREE.MeshBasicMaterial({
+          color: colorHex, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false
+        });
+        explosionMats[colorHex] = mat;
+      }
       for (let i = 0; i < count; i++) {
         const m = new THREE.Mesh(particleGeo, mat);
         m.position.set(x, y, z);
-        scene.add(m);
         particles.push({
           mesh: m,
           vx: (Math.random() - 0.5) * 28,
@@ -2297,6 +2890,11 @@
         g.add(blueSp);
         siren = { redSp, blueSp };
       }
+      // Soft contact shadow under enemy traffic
+      const shadow = new THREE.Mesh(enemyShadowGeo, blobShadowMat);
+      shadow.rotation.x = -Math.PI * 0.5;
+      shadow.position.set(0, -0.13, 0);
+      g.add(shadow);
       return { mesh: g, siren };
     }
 
@@ -2932,6 +3530,11 @@
       }
     }
 
+    // Latest rail hue, shared with the instanced highway batch (the per-segment
+    // materials are gone now that the road is submitted as instances).
+    const railColorL = new THREE.Color();
+    const railColorR = new THREE.Color();
+
     function updateRoadSegments() {
       const baseSlice = Math.floor(worldDistance / SEG_LEN);
       const baseX = getCurveX(-worldDistance);
@@ -2939,8 +3542,10 @@
 
       const hueShift = (worldDistance * 0.00018) % 1;
       skyUniforms.uHueShift.value = hueShift;
-      const railColorL = new THREE.Color().setHSL((0.52 + hueShift) % 1, 1.0, 0.56);
-      const railColorR = new THREE.Color().setHSL((0.86 + hueShift) % 1, 1.0, 0.58);
+      // Slightly pushed over 1.0 so the guardrail neon clears the bloom threshold
+      // and carries a thin halo instead of looking like flat paint.
+      railColorL.setHSL((0.52 + hueShift) % 1, 1.0, 0.56).multiplyScalar(1.55);
+      railColorR.setHSL((0.86 + hueShift) % 1, 1.0, 0.58).multiplyScalar(1.55);
 
       for (let i = 0; i < SEG_COUNT; i++) {
         const sliceIdx = baseSlice - 3 + i;
@@ -2963,8 +3568,6 @@
 
           seg.group.position.set((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5);
           seg.group.lookAt(x2, y2, z2);
-          seg.railMatL.color.copy(railColorL);
-          seg.railMatR.color.copy(railColorR);
           seg.pylon.visible = sliceIdx % 8 === 0;
           seg.warnStrip.visible = warnSlices.has(sliceIdx);
           if (boostPadSlices.has(sliceIdx)) {
@@ -3012,6 +3615,14 @@
       lastTime = now;
       const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
       const tSec = now * 0.001;
+      if (gameState === 'playing' && rawDt < 0.25) {
+        frameSum += rawDt;
+        if (++frameCount >= 100) {
+          const next = frameSum > 2.55 ? Math.max(0.65,renderScale-0.125) : frameSum < 1.78 ? Math.min(1,renderScale+0.05) : renderScale;
+          frameSum=frameCount=0;
+          if (next !== renderScale) { renderScale=next; applyGraphicsQuality(); }
+        }
+      }
 
       // Animate global shaders & scrolling chevrons
       skyUniforms.uTime.value = tSec;
@@ -3330,7 +3941,11 @@
         playerGroup.position.set(player.laneX, 0.22 + player.jumpY + hoverBob, 0);
         playerGroup.rotation.set(player.pitch, roadYaw * 0.32, player.roll);
 
-        playerGroundGlow.position.set(player.laneX, 0.03, 0.2);
+        playerGroundGlow.position.set(player.laneX, 0.04, 0.2);
+        playerShadow.position.set(player.laneX, 0.022, 0.05);
+        playerShadow.material.opacity = Math.max(0.12, 0.92 - player.jumpY * 0.18);
+        const shadowScale = 1 + Math.min(0.4, player.jumpY * 0.08);
+        playerShadow.scale.set(shadowScale, shadowScale, 1);
         const glowScale = 1 + Math.min(0.9, player.jumpY * 0.16);
         playerGroundGlow.scale.set(glowScale, glowScale, 1);
         playerGroundGlow.material.opacity = Math.max(0.14, 0.56 - player.jumpY * 0.06);
@@ -3374,15 +3989,21 @@
           t.mesh.position.z += speed * 0.42 * dt;
           if (t.mesh.position.z > 30) t.mesh.position.z -= 378;
         }
+        for (const p of cityProps) {
+          p.mesh.position.z += speed * 0.42 * dt;
+          if (p.mesh.position.z > 30) p.mesh.position.z -= p.wrap;
+        }
         for (const p of portals) {
           p.z += speed * dt;
           if (p.z > 22) p.z -= PORTAL_SPACING * portals.length;
         }
-        for (const s of streaks) {
-          s.mesh.position.z += speed * s.speedMult * (isBoosting ? 1.8 : 1.0) * dt;
-          s.mesh.scale.z = isBoosting ? 2.6 : 1.0;
-          if (s.mesh.position.z > 18) s.mesh.position.z = -210 - Math.random() * 40;
+        for (let si = 0; si < STREAK_COUNT; si++) {
+          const s = streaks[si];
+          const zIdx = si * 4 + 2;
+          streakData[zIdx] += speed * s.speedMult * (isBoosting ? 1.8 : 1.0) * dt;
+          if (streakData[zIdx] > 18) streakData[zIdx] = -210 - Math.random() * 40;
         }
+        updateStreakGeometry(isBoosting, Math.min(1, player.boostTimer / 2.2));
         for (const f of fighters) {
           f.z += (speed * 0.25 + f.speed) * dt;
           if (f.z > 35) f.z = -340 - Math.random() * 80;
@@ -3412,7 +4033,10 @@
         playerGroup.visible = true;
         playerGroup.position.set(0, 0.28 + Math.sin(tSec * 2.4) * 0.11, 0);
         playerGroup.rotation.set(0.02, Math.sin(tSec * 0.45) * 0.18, Math.sin(tSec * 1.1) * 0.05);
-        playerGroundGlow.position.set(0, 0.03, 0.2);
+        playerGroundGlow.position.set(0, 0.04, 0.2);
+        playerShadow.position.set(0, 0.022, 0.05);
+        playerShadow.material.opacity = 0.92;
+        playerShadow.scale.set(1, 1, 1);
         playerGroundGlow.scale.set(1.05, 1.05, 1);
         playerGroundGlow.material.opacity = 0.62;
         playerGroundGlow.material.map = glowTexCyan;
@@ -3424,14 +4048,21 @@
           t.mesh.position.z += 12 * dt;
           if (t.mesh.position.z > 30) t.mesh.position.z -= 378;
         }
+        for (const p of cityProps) {
+          p.mesh.position.z += 12 * dt;
+          if (p.mesh.position.z > 30) p.mesh.position.z -= p.wrap;
+        }
         for (const p of portals) {
           p.z += 26 * dt;
           if (p.z > 22) p.z -= PORTAL_SPACING * portals.length;
         }
-        for (const s of streaks) {
-          s.mesh.position.z += 28 * s.speedMult * dt;
-          if (s.mesh.position.z > 18) s.mesh.position.z = -210 - Math.random() * 40;
+        for (let si = 0; si < STREAK_COUNT; si++) {
+          const s = streaks[si];
+          const zIdx = si * 4 + 2;
+          streakData[zIdx] += 28 * s.speedMult * dt;
+          if (streakData[zIdx] > 18) streakData[zIdx] = -210 - Math.random() * 40;
         }
+        updateStreakGeometry(false, 0);
         for (const f of fighters) {
           f.z += 38 * dt;
           if (f.z > 35) f.z = -340 - Math.random() * 80;
@@ -3440,7 +4071,26 @@
         }
       }
 
+      const poolPulse = player.boostTimer > 0 && gameState === "playing" ? 1.35 : 1;
+      poolMatL.opacity = basePoolOpacity * poolPulse;
+      poolMatR.opacity = basePoolOpacity * poolPulse;
+
       updateRoadSegments();
+      submitHighway(railColorL, railColorR);
+      // Particle sparks: one InstancedMesh instead of one draw call per spark.
+      const liveSparks = Math.min(256, particles.length);
+      sparks.count = liveSparks;
+      for (let i = 0; i < liveSparks; i++) {
+        const mesh = particles[i].mesh;
+        mesh.updateMatrix();
+        sparks.setMatrixAt(i, mesh.matrix);
+        sparks.setColorAt(i, mesh.material.color);
+      }
+      sparks.instanceMatrix.needsUpdate = true;
+      if (sparks.instanceColor) sparks.instanceColor.needsUpdate = true;
+      // Film grain & nitro aberration drive the shared camera work.
+      cinemaPass.uniforms.uTime.value = tSec;
+      cinemaPass.uniforms.uBoost.value = Math.max(0, (currentFov - 70) / 18);
       if (useBloom) composer.render(); else renderer.render(scene, camera);
     }
 
