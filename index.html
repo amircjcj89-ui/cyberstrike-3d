@@ -1936,10 +1936,11 @@
     );
     scene.add(stars);
 
-    // Speed Streaks / Warp Lines — one BufferGeometry of camera-facing billboards
-    // instead of 90 separate boxes + draw calls; they thin out with quality so ECO
-    // stays cheap.
+    // Speed Streaks / Warp Lines — every streak is a pair of crossed additive
+    // ribbons inside ONE BufferGeometry, replacing 90 separate boxes and their 90
+    // draw calls. They get longer and brighter during boost.
     const STREAK_COUNT = 110;
+    const STREAK_VERTS = 8; // 4 horizontal ribbon verts + 4 vertical ribbon verts
     const streakGroup = new THREE.Group();
     scene.add(streakGroup);
     const speedLines = streakGroup;
@@ -1958,15 +1959,19 @@
       streakColors[i * 3 + 2] = cyanish ? 1.0 : 0.90;
       streaks.push({ speedMult: 0.9 + Math.random() * 0.8 });
     }
-    const streakPosBuf = new THREE.BufferAttribute(new Float32Array(STREAK_COUNT * 12), 3);
+    const streakPosBuf = new THREE.BufferAttribute(new Float32Array(STREAK_COUNT * STREAK_VERTS * 3), 3);
     streakPosBuf.setUsage(THREE.DynamicDrawUsage);
-    const ribbonColors = new Float32Array(STREAK_COUNT * 12);
-    for (let i = 0; i < STREAK_COUNT * 4; i++) {
-      const j = (i >> 2) * 3;
-      ribbonColors.set(streakColors.subarray(j,j+3), i*3);
+    const ribbonColors = new Float32Array(STREAK_COUNT * STREAK_VERTS * 3);
+    for (let i = 0; i < STREAK_COUNT; i++) {
+      for (let v = 0; v < STREAK_VERTS; v++) {
+        const dst = (i * STREAK_VERTS + v) * 3;
+        ribbonColors[dst] = streakColors[i * 3];
+        ribbonColors[dst + 1] = streakColors[i * 3 + 1];
+        ribbonColors[dst + 2] = streakColors[i * 3 + 2];
+      }
     }
     const streakColBuf = new THREE.BufferAttribute(ribbonColors, 3);
-    const streakAlphaBuf = new THREE.BufferAttribute(new Float32Array(STREAK_COUNT * 4), 1);
+    const streakAlphaBuf = new THREE.BufferAttribute(new Float32Array(STREAK_COUNT * STREAK_VERTS), 1);
     streakAlphaBuf.setUsage(THREE.DynamicDrawUsage);
     const streakGeo = new THREE.BufferGeometry();
     streakGeo.setAttribute("position", streakPosBuf);
@@ -1976,7 +1981,7 @@
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide, forceSinglePass: true,
+      side: THREE.DoubleSide,
       vertexShader: `
         attribute vec3 aColor;
         attribute float aAlpha;
@@ -2002,11 +2007,14 @@
     streakGroup.add(streakMesh);
     const streakIndices = [];
     for (let i = 0; i < STREAK_COUNT; i++) {
-      streakIndices.push(i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 2, i * 4 + 1, i * 4 + 3);
+      // Each ribbon is a quad 0,1,2,3 (head-left, head-right, tail-left, tail-right).
+      const h = i * STREAK_VERTS;
+      const v = h + 4;
+      streakIndices.push(h, h + 1, h + 2, h + 2, h + 1, h + 3);
+      streakIndices.push(v, v + 1, v + 2, v + 2, v + 1, v + 3);
     }
     streakGeo.setIndex(streakIndices);
     function updateStreakGeometry(isBoosting, boostAmount) {
-      const keep = settings.graphicsQuality === "eco" ? 0.45 : 1.0;
       const pos = streakPosBuf.array;
       const alpha = streakAlphaBuf.array;
       for (let i = 0; i < STREAK_COUNT; i++) {
@@ -2015,15 +2023,23 @@
         const sy = streakData[i * 4 + 1];
         const sz = streakData[i * 4 + 2];
         const len = streakData[i * 4 + 3] * (isBoosting ? 2.6 : 1.0) * (1 + boostAmount * 0.5);
-        const w = (isBoosting ? 0.075 : 0.045) * (0.7 + s.speedMult * 0.3);
-        const a = (i < Math.floor(STREAK_COUNT * keep)) ? (isBoosting ? 1.0 : 0.55) : 0.0;
-        const o = i * 12;
-        pos[o + 0] = sx - w; pos[o + 1] = sy; pos[o + 2] = sz;
-        pos[o + 3] = sx + w; pos[o + 4] = sy; pos[o + 5] = sz;
-        pos[o + 6] = sx - w; pos[o + 7] = sy; pos[o + 8] = sz - len;
-        pos[o + 9] = sx + w; pos[o + 10] = sy; pos[o + 11] = sz - len;
-        const ao = i * 4;
-        alpha[ao + 0] = a; alpha[ao + 1] = a; alpha[ao + 2] = 0; alpha[ao + 3] = 0;
+        const w = (isBoosting ? 0.09 : 0.055) * (0.7 + s.speedMult * 0.3);
+        const a = isBoosting ? 1.0 : 0.55;
+        const tail = a * 0.12;
+        let o = i * STREAK_VERTS * 3;
+        // Horizontal ribbon (width on X)
+        pos[o++] = sx - w; pos[o++] = sy; pos[o++] = sz;
+        pos[o++] = sx + w; pos[o++] = sy; pos[o++] = sz;
+        pos[o++] = sx - w; pos[o++] = sy; pos[o++] = sz - len;
+        pos[o++] = sx + w; pos[o++] = sy; pos[o++] = sz - len;
+        // Vertical ribbon (width on Y) — keeps the streak visible from every angle
+        pos[o++] = sx; pos[o++] = sy - w; pos[o++] = sz;
+        pos[o++] = sx; pos[o++] = sy + w; pos[o++] = sz;
+        pos[o++] = sx; pos[o++] = sy - w; pos[o++] = sz - len;
+        pos[o++] = sx; pos[o++] = sy + w; pos[o++] = sz - len;
+        const ao = i * STREAK_VERTS;
+        alpha[ao] = a; alpha[ao + 1] = a; alpha[ao + 2] = tail; alpha[ao + 3] = tail;
+        alpha[ao + 4] = a; alpha[ao + 5] = a; alpha[ao + 6] = tail; alpha[ao + 7] = tail;
       }
       streakPosBuf.needsUpdate = true;
       streakAlphaBuf.needsUpdate = true;
@@ -2582,6 +2598,7 @@
     scene.add(cityGroup);
     const towers = [];
     let cityProps = [];
+    const shoulderProps = [];
 
     // Overhead Patrol Fighter Jets
     const fighterGroup = new THREE.Group();
@@ -2618,9 +2635,11 @@
         tMesh.position.set(xOff, yOff, -i * 13.5);
         cityGroup.add(tMesh);
         towers.push({ mesh: tMesh, baseX: xOff, baseY: yOff });
-        // Approximate roof slot: the GLB base sits on y=0 before yOff, so the roof
-        // is the object's own height added on top of yOff.
-        const roofY = yOff + (useBlock ? 34 * scaleVar : 68 * scaleVar) * 0.9;
+        // Roof slot measured from the real bounding box (building and block GLBs
+        // differ in which axis their target length is fitted to, so a guessed
+        // height would leave aerials floating or buried).
+        tMesh.updateMatrixWorld(true);
+        const roofY = new THREE.Box3().setFromObject(tMesh).max.y;
         skylineAnchors.push({ x: xOff, y: roofY, z: -i * 13.5, side, scaleVar, index: i });
       }
       // Rooftop hardware: aerials, mast clusters and neon fins on alternating towers.
@@ -2640,9 +2659,9 @@
       }));
       for (let a = 0; a < skylineAnchors.length; a++) {
         const an = skylineAnchors[a];
-        // Mast + beacon on every third tower
+        // Mast + beacon on most towers
         if (an.index % 3 !== 1) {
-          const mh = 10 + (an.scaleVar % 0.6) * 16;
+          const mh = 9 + (an.index % 5) * 3.5;
           const mast = new THREE.Mesh(mastGeo, mastMat);
           mast.scale.set(1, mh / 16, 1);
           mast.position.set(an.x + (an.index % 2 ? 2.2 : -2.2), an.y + mh * 0.5, an.z);
@@ -2653,27 +2672,30 @@
           skylineProps.push({ mesh: mast, z0: an.z, wrap: 378 });
           skylineProps.push({ mesh: tip, z0: an.z, wrap: 378 });
         }
-        // Tall holographic board every fourth tower, facing the road
+        // Tall holographic board every fourth tower, mounted on the roof
         if (an.index % 4 === 0) {
           const board = new THREE.Mesh(finBoardGeo, holoMats[(an.index / 4) % holoMats.length]);
-          board.position.set(an.x + an.side * 5.5, an.y + 10, an.z);
-          board.rotation.y = -an.side * 0.42;
+          board.position.set(an.x, an.y + 5.6, an.z);
+          board.rotation.y = an.side * 0.38;
           cityGroup.add(board);
           skylineProps.push({ mesh: board, z0: an.z, wrap: 378 });
         }
       }
-      // A few real 3D roadside landmarks just outside the guardrail: billboard
-      // pylons and slab towers, so the shoulder is not empty air.
-      const shoulderSlabGeo = new THREE.BoxGeometry(4.2, 30, 4.2);
+      // Roadside landmark pylons just outside the guardrail: they follow the road
+      // curve (see updateRoadSegments) so the shoulder keeps 3D presence.
+      shoulderProps.length = 0;
+      const shoulderSlabGeo = new THREE.BoxGeometry(3.6, 26, 3.6);
       const shoulderMat = new THREE.MeshStandardMaterial({ color: 0x0d1428, metalness: 0.78, roughness: 0.32, envMapIntensity: 1.2 });
+      const shoulderBandGeo = new THREE.BoxGeometry(3.76, 0.34, 3.76);
       for (let s = 0; s < 4; s++) {
         const side = s % 2 === 0 ? -1 : 1;
         const slab = new THREE.Mesh(shoulderSlabGeo, shoulderMat);
-        slab.position.set(side * 15.5, 9, -s * 46 - 22);
+        slab.position.set(side * 16.5, 7, -s * 46 - 22);
         cityGroup.add(slab);
-        const band = new THREE.Mesh(new THREE.BoxGeometry(4.36, 0.34, 4.36), side < 0 ? mastTipCyan : mastTipMag);
-        band.position.set(side * 15.5, 21, -s * 46 - 22);
+        const band = new THREE.Mesh(shoulderBandGeo, side < 0 ? mastTipCyan : mastTipMag);
+        band.position.set(side * 16.5, 20, -s * 46 - 22);
         cityGroup.add(band);
+        shoulderProps.push({ mesh: slab, side, yOff: 7 }, { mesh: band, side, yOff: 20 });
         skylineProps.push({ mesh: slab, z0: slab.position.z, wrap: 378 });
         skylineProps.push({ mesh: band, z0: slab.position.z, wrap: 378 });
       }
@@ -3577,6 +3599,13 @@
             seg.boostPad.visible = false;
           }
         }
+      }
+
+      // Roadside landmark pylons hug the curved shoulder
+      for (const sh of shoulderProps) {
+        const gz = -worldDistance + sh.mesh.position.z;
+        sh.mesh.position.x = (getCurveX(gz) - baseX) + sh.side * 16.5;
+        sh.mesh.position.y = (getHeightY(gz) - baseY) + sh.yOff;
       }
 
       // Align massive Portal Gates along curved highway
