@@ -2722,6 +2722,16 @@
         stripL.position.set(-8.05, 5.4, 0.55); arch.add(stripL);
         const stripR = new THREE.Mesh(new THREE.BoxGeometry(0.22, 10.6, 0.32), gantryNeonMag);
         stripR.position.set(8.05, 5.4, 0.55); arch.add(stripR);
+        // Light accent sprites at the strip ends: cheap "lamp" flares that read as
+        // the arch illuminating the wet road beneath it (far cheaper than real lights).
+        for (const [lx, tex] of [[-8.05, glowTexCyan], [8.05, glowTexMagenta]]) {
+          const flare = new THREE.Sprite(new THREE.SpriteMaterial({
+            map: tex, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.85
+          }));
+          flare.scale.set(4.2, 4.2, 1);
+          flare.position.set(lx, 10.5, 0.6);
+          arch.add(flare);
+        }
         // Real GLB flanking portal monoliths on outer shoulders
         if (models.portalGate) {
           const gL = cloneModel("portalGate");
