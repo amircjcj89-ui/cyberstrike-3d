@@ -5,7 +5,7 @@ Upgraded edition with **14 CC0 1.0 PBR 3D GLB models** (with synthesized neon em
 ## How to Run (Windows / macOS / Linux)
 Because modern browsers block `file://` loading of `.glb` 3D files and ES modules, serve the folder with a tiny local HTTP server:
 
-- **Windows (easiest):** Double-click `start-windows.bat` (uses Python if installed) — then open `http://localhost:8000`.
+- **Windows:** In PowerShell, run `powershell -ExecutionPolicy Bypass -File scripts\start-windows.ps1` (uses Python if installed) — then open `http://localhost:8000`.
 - **Or any OS via Python:**
   ```bash
   python3 -m http.server 8000
